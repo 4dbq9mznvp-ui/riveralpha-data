@@ -231,7 +231,10 @@ given block, which is a statement about the file, not a per-prediction receipt.
 
 Anchor payload files are immutable and `anchors.jsonl` is append-only. Proof
 files grow monotonically — upgrading a pending receipt to a Bitcoin proof only
-adds branches, never removes evidence.
+adds branches, never removes evidence. A missing or empty `anchors.jsonl` (or
+`documents.jsonl`) fails verification rather than reporting a vacuous success:
+an index deleted to hide its evidence must not look like a repository that has
+never anchored anything.
 
 ### Stamped documents
 
@@ -243,6 +246,8 @@ it will be applied to.
 
 ```bash
 node verify-anchors.mjs --documents data/anchor .
+# require the latest stamp of every stamped path to match the file's current bytes
+node verify-anchors.mjs --documents data/anchor . --require-current-documents
 ```
 
 Each entry is checked by hashing the file as it stands and comparing with the
@@ -250,6 +255,15 @@ digest inside the proof. A file edited after stamping is reported as
 `SUPERSEDED` rather than as a failure: the old proof still establishes what the
 file said when it was stamped, and it simply does not cover the new text. This
 is why the plan is amended by appending rather than by editing.
+
+`--require-current-documents` turns that report into a verdict. For every path
+in the index, the **most recent** stamp (by `stampedAt`, later line on a tie)
+must still match the file's current bytes; if that path was edited or removed
+since, verification fails with exit 1 and names the paths. Older superseded
+stamps for the same path stay valid evidence of what it said then — the
+pre-registration is stamped again after an amendment, so its first stamp is
+`SUPERSEDED` while its latest stamp is current, and that state passes. CI runs
+this check so an edited pre-registration cannot pass as green.
 
 Anchors also carry a `.sigstore.json` bundle: a
 [Sigstore](https://www.sigstore.dev) signature recorded in the public Rekor

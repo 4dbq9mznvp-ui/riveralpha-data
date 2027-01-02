@@ -22,7 +22,20 @@
  *
  *   node verify-anchors.mjs [rounds.jsonl] [scores.jsonl] [anchorDir] [--check-bitcoin] [--cache <path>]
  *
- * 종료코드: 0 정상 / 1 검증 실패(증거가 틀렸다) / 2 확인 못함(블록 탐색기에 닿지 못했다).
+ * `--documents` 는 체인 대신 `data/anchor/documents.jsonl` 의 문서 스탬프를 검사한다:
+ *
+ *   node verify-anchors.mjs --documents [anchorDir] [repoRoot] [--require-current-documents] [--check-bitcoin]
+ *
+ * 문서가 스탬프된 뒤 바뀌면 그 스탬프는 SUPERSEDED 로 보고만 하고 exit 0 이다(옛 증거는
+ * 옛 내용에 대해 여전히 유효하다). `--require-current-documents` 를 주면 경로마다 **가장 최근**
+ * 스탬프(stampedAt 기준)가 지금 파일 바이트와 일치해야 한다 — 수정·삭제된 경로가 하나라도
+ * 있으면 exit 1 이다(CI 가 이 옵션으로 돌기 때문에 사전등록 수정이 초록불로 지나갈 수 없다).
+ * 옛 스탬프가 SUPERSEDED 인 것 자체는 정상이다: 같은 경로의 최신 스탬프가 current 이면 된다.
+ *
+ * 색인 파일(`anchors.jsonl`·`documents.jsonl`)이 없거나 비어 있으면 "아직 없음"으로
+ * 통과시키지 않고 실패한다 — 색인을 지워 증거 전체를 숨길 수 있으면 검증이 아니다.
+ *
+ * 종료코드: 0 정상 / 1 검증 실패(증거가 틀렸다) / 2 확인 못함(블록 탐색기에 닿지 못했다) 또는 사용법 오류.
  * 1과 2를 나눈 이유는 catch 블록 주석에 적어뒀다.
  */
 import { createHash } from "node:crypto";
@@ -364,16 +377,16 @@ async function bitcoinMerkleRoot(height, cache) {
  * 문서 스탬프 검증 — 체인이 아니라 **파일 내용**이 언제부터 이 상태였는지를 본다.
  * 사전등록 계획처럼 데이터보다 먼저 고정됐음을 보여야 하는 파일에 쓴다.
  */
-async function verifyDocuments(anchorDir, repoRoot, checkBitcoin, cache) {
+async function verifyDocuments(anchorDir, repoRoot, checkBitcoin, cache, requireCurrentDocuments) {
   const indexPath = join(anchorDir, "documents.jsonl");
+  // 색인이 없거나 비면 "아직 스탬프 없음"으로 통과시키지 않는다. 그 출력은 색인 파일을
+  // 지워 모든 문서 증거를 숨기는 것만으로 얻을 수 있으므로, 통과가 곧 검증의 부재다.
   if (!existsSync(indexPath)) {
-    console.log("document verification OK: no documents stamped yet");
-    return;
+    fail(`documents index missing (${indexPath}): an absent index proves nothing — restore it or pass the right anchor directory`);
   }
   const docs = readJsonl(indexPath, "documents");
   if (docs.length === 0) {
-    console.log("document verification OK: no documents stamped yet");
-    return;
+    fail(`documents index is empty (${indexPath}): a stamp index with no entries proves nothing`);
   }
 
   let confirmed = 0;
@@ -381,7 +394,8 @@ async function verifyDocuments(anchorDir, repoRoot, checkBitcoin, cache) {
   let changed = 0;
   const checked = [];
 
-  for (const doc of docs) {
+  for (let index = 0; index < docs.length; index++) {
+    const doc = docs[index];
     const label = doc.path ?? "?";
     const filePath = join(repoRoot, doc.path);
     const otsPath = join(repoRoot, doc.otsFile);
@@ -394,7 +408,8 @@ async function verifyDocuments(anchorDir, repoRoot, checkBitcoin, cache) {
 
     // 파일이 남아 있으면 현재 내용이 스탬프된 내용인지 본다. 다르면 실패가 아니라
     // **사실 보고**다 — 옛 증거는 옛 내용에 대해 여전히 유효하고, 바뀌었다는 것
-    // 자체가 독자가 알아야 할 정보다.
+    // 자체가 독자가 알아야 할 정보다. (--require-current-documents 를 주면 아래에서
+    // 이 보고가 판정으로 바뀐다.)
     let matchesNow = null;
     if (existsSync(filePath)) {
       matchesNow = sha256Hex(readFileSync(filePath)) === doc.sha256;
@@ -405,7 +420,46 @@ async function verifyDocuments(anchorDir, repoRoot, checkBitcoin, cache) {
     const pending = detached.attestations.filter((s) => s.attestation.type === "pending");
     const state = matchesNow === null ? "file absent" : matchesNow ? "current" : "SUPERSEDED";
 
-    checked.push({ label, bitcoin, pending, state });
+    checked.push({ label, path: doc.path ?? "", sha256: doc.sha256, stampedAt: doc.stampedAt, index, bitcoin, pending, state });
+  }
+
+  // --require-current-documents: 경로마다 **가장 최근** 스탬프가 지금 파일과 같아야 한다.
+  // "어느 스탬프 하나라도 current"가 아니다 — 옛 내용으로 파일을 되돌리면 옛 스탬프는
+  // current 가 되지만 최신 스탬프는 SUPERSEDED 가 되므로, 최신 스탬프를 기준으로 본다.
+  // stampedAt 이 같거나 읽을 수 없으면 색인에서 뒤에 있는 줄(append-only)을 최신으로 본다.
+  let requiredCurrentPaths = null;
+  if (requireCurrentDocuments) {
+    const stampTime = (entry) => {
+      const t = Date.parse(entry.stampedAt ?? "");
+      return Number.isFinite(t) ? t : -Infinity;
+    };
+    const latestByPath = new Map();
+    for (const entry of checked) {
+      const previous = latestByPath.get(entry.path);
+      if (!previous) {
+        latestByPath.set(entry.path, entry);
+        continue;
+      }
+      const time = stampTime(entry);
+      const previousTime = stampTime(previous);
+      if (time > previousTime || (time === previousTime && entry.index > previous.index)) {
+        latestByPath.set(entry.path, entry);
+      }
+    }
+    const stale = [...latestByPath.values()].filter((entry) => entry.state !== "current");
+    if (stale.length > 0) {
+      const detail = stale
+        .map(
+          (entry) =>
+            `${entry.label} [${entry.state}] latest stamp ${entry.stampedAt ?? "?"} sha256 ${String(entry.sha256).slice(0, 12)}…`,
+        )
+        .join("; ");
+      fail(
+        `current document requirement not met — the most recent stamp for a path no longer matches the file: ${detail}` +
+          "\n    (--require-current-documents: a document edited or removed after its latest stamp fails verification)",
+      );
+    }
+    requiredCurrentPaths = [...latestByPath.keys()].sort();
   }
 
   // 2단계: 네트워크 대조. 1단계(로컬 검사)를 전부 끝낸 뒤에만 시작한다 — 아래에서
@@ -446,21 +500,26 @@ async function verifyDocuments(anchorDir, repoRoot, checkBitcoin, cache) {
         "      It does not cover the current text — that needs its own stamp.",
     );
   }
+  if (requiredCurrentPaths) {
+    console.log(
+      `current document requirement: OK — ${requiredCurrentPaths.length} path(s), latest stamp matches the current bytes (${requiredCurrentPaths.join(", ")})`,
+    );
+  }
 }
 
 async function verify(roundsPath, scoresPath, anchorDir, checkBitcoin, cache) {
   const indexPath = join(anchorDir, "anchors.jsonl");
+  // verifyDocuments 와 같은 이유로 부재·빈 색인은 통과가 아니라 실패다. 지워서 숨길 수 있는
+  // 앵커 색인은 앵커가 없는 것과 구분되지 않는다.
   if (!existsSync(indexPath)) {
-    console.log("anchor verification OK: no anchors published yet");
-    return;
+    fail(`anchor index missing (${indexPath}): an absent index proves nothing — restore it or pass the right anchor directory`);
   }
 
   const rounds = readJsonl(roundsPath, "rounds");
   const scores = readJsonl(scoresPath, "scores");
   const anchors = readJsonl(indexPath, "anchors");
   if (anchors.length === 0) {
-    console.log("anchor verification OK: no anchors published yet");
-    return;
+    fail(`anchor index is empty (${indexPath}): an anchor index with no entries proves nothing`);
   }
 
   let pendingOnly = 0;
@@ -608,6 +667,14 @@ async function verify(roundsPath, scoresPath, anchorDir, checkBitcoin, cache) {
 const args = process.argv.slice(2);
 const checkBitcoin = args.includes("--check-bitcoin");
 const documentsOnly = args.includes("--documents");
+const requireCurrentDocuments = args.includes("--require-current-documents");
+
+// 문서 플래그가 앵커 모드에서 조용히 무시되면, CI 에 플래그를 걸어놓고도 아무것도 강제하지
+// 않는 상태를 초록불로 지나가게 된다. 그래서 무시하지 않고 사용법 오류로 멈춘다.
+if (requireCurrentDocuments && !documentsOnly) {
+  console.error("--require-current-documents only applies with --documents");
+  process.exit(2);
+}
 
 // `--cache <path>` 의 값은 `--` 로 시작하지 않아 그냥 두면 위치 인자로 빨려 들어간다.
 const cacheIndex = args.indexOf("--cache");
@@ -624,7 +691,7 @@ const cache = openBlockCache(cachePath);
 
 try {
   if (documentsOnly) {
-    await verifyDocuments(positional[0] ?? "data/anchor", positional[1] ?? ".", checkBitcoin, cache);
+    await verifyDocuments(positional[0] ?? "data/anchor", positional[1] ?? ".", checkBitcoin, cache, requireCurrentDocuments);
   } else {
     await verify(
       positional[0] ?? "data/log/crypto/rounds.jsonl",
